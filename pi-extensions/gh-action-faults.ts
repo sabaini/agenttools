@@ -12,6 +12,18 @@ import path from "node:path";
 
 const RUN_LIMIT = 20;
 
+// Conclusions a user typically wants to triage. `gh run list --status` accepts
+// only a single value, so we query each conclusion and merge results. Querying
+// only "failure" silently drops cancelled/timed_out/startup_failure runs that
+// are usually worth investigating (e.g. a long run cancelled because it got
+// stuck, or a job that timed out).
+const FAULT_CONCLUSIONS = [
+	"failure",
+	"cancelled",
+	"timed_out",
+	"startup_failure",
+] as const;
+
 interface RunSummary {
 	databaseId?: number;
 	id?: number;
@@ -152,6 +164,7 @@ function formatRunLabel(run: RunSummary): string {
 		run.workflowName ?? "workflow",
 		run.displayTitle ? `— ${run.displayTitle}` : "",
 		run.headBranch ? `(${run.headBranch})` : "",
+		run.conclusion ? `[${run.conclusion}]` : "",
 		run.event ? `[${run.event}]` : "",
 		run.createdAt ? `@ ${run.createdAt}` : "",
 	];
@@ -273,28 +286,69 @@ async function listFailedRuns(
 	repoPath: string,
 	repoName?: string,
 ): Promise<RunSummary[]> {
-	const result = await pi.exec(
-		"gh",
-		withRepo(
-			[
-				"run",
-				"list",
-				"--status",
-				"failure",
-				"--limit",
-				String(RUN_LIMIT),
-				"--json",
-				"databaseId,displayTitle,workflowName,headBranch,event,createdAt,updatedAt,conclusion,headSha",
-			],
-			repoName,
+	const jsonFields =
+		"databaseId,displayTitle,workflowName,headBranch,event,createdAt,updatedAt,conclusion,headSha";
+
+	// `gh run list --status` only accepts a single conclusion, so fetch each
+	// fault conclusion in parallel and merge. Tolerate partial failures so a
+	// transient error for one conclusion does not hide the others; only throw if
+	// every conclusion failed.
+	const settled = await Promise.allSettled(
+		FAULT_CONCLUSIONS.map((conclusion) =>
+			pi
+				.exec(
+					"gh",
+					withRepo(
+						[
+							"run",
+							"list",
+							"--status",
+							conclusion,
+							"--limit",
+							String(RUN_LIMIT),
+							"--json",
+							jsonFields,
+						],
+						repoName,
+					),
+					{ cwd: repoPath },
+				)
+				.then((result) => {
+					if (result.code !== 0) {
+						throw new Error(
+							result.stderr.trim() ||
+								`Failed to list GitHub Actions runs with status ${conclusion}`,
+						);
+					}
+					const data = JSON.parse(result.stdout) as RunSummary[];
+					return Array.isArray(data) ? data.filter((run) => getRunId(run) !== null) : [];
+				}),
 		),
-		{ cwd: repoPath },
 	);
-	if (result.code !== 0) {
-		throw new Error(result.stderr.trim() || "Failed to list GitHub Actions runs");
+
+	const errors: string[] = [];
+	const seen = new Set<number>();
+	const merged: RunSummary[] = [];
+	for (const result of settled) {
+		if (result.status === "fulfilled") {
+			for (const run of result.value) {
+				const id = getRunId(run);
+				if (id !== null && !seen.has(id)) {
+					seen.add(id);
+					merged.push(run);
+				}
+			}
+		} else {
+			errors.push(String(result.reason));
+		}
 	}
-	const data = JSON.parse(result.stdout) as RunSummary[];
-	return Array.isArray(data) ? data.filter((run) => getRunId(run) !== null) : [];
+
+	if (merged.length === 0 && errors.length > 0) {
+		throw new Error(errors[0]);
+	}
+
+	merged.sort((a, b) => (b.createdAt ?? "").localeCompare(a.createdAt ?? ""));
+	return merged.slice(0, RUN_LIMIT);
 }
 
 async function getRunDetails(

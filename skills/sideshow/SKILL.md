@@ -19,7 +19,7 @@ variables, CDN allowlist, sizing):
 sideshow guide        # or: curl -s $SIDESHOW_URL/guide
 ```
 
-If `SIDESHOW_URL` is unset, the surface is at `http://localhost:4242`. If it
+If `SIDESHOW_URL` is unset, the surface is at `http://localhost:8228`. If it
 is not running, start it: `sideshow serve` (or `npx sideshow serve`). If the
 `sideshow` command is not on PATH but you are inside this repo, use
 `node bin/sideshow.js ...` as the CLI command.
