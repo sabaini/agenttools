@@ -1,15 +1,29 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 
 import {
-	__test,
+	PREPARE_REVIEW_SCRIPT,
+	PRESENT_REVIEW_SCRIPT,
+	getExtraRubricDirs,
+	loadReviewTypes,
 	prepareReviewRequest,
+	presentReviewMarkdown,
 	restoreSelection,
+	scopeArgs,
 	type ReviewType,
 } from "../review/core.ts";
+
+const execFileAsync = promisify(execFile);
+
+type ExecCall = { command: string; args: string[]; cwd?: string };
+type ExecResult = { code: number; stdout: string; stderr: string };
+type PromptCommand = { source: string; name: string; path?: string; sourceInfo?: { path?: string } };
 
 async function withTempDir(prefix: string, run: (dir: string) => Promise<void> | void): Promise<void> {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
@@ -20,465 +34,100 @@ async function withTempDir(prefix: string, run: (dir: string) => Promise<void> |
 	}
 }
 
-async function withCwd<T>(dir: string, run: () => Promise<T>): Promise<T> {
-	const previousCwd = process.cwd();
-	process.chdir(dir);
-	try {
-		return await run();
-	} finally {
-		process.chdir(previousCwd);
-	}
+/** A pi stand-in whose exec() is scripted by the test. */
+function fakePi(
+	respond: (call: ExecCall) => Promise<ExecResult> | ExecResult,
+	commands: PromptCommand[] = [],
+) {
+	const calls: ExecCall[] = [];
+	const pi = {
+		getCommands: () => commands,
+		async exec(command: string, args: string[], options?: { cwd?: string }) {
+			const call = { command, args, cwd: options?.cwd };
+			calls.push(call);
+			return respond(call);
+		},
+	};
+	return { pi: pi as never, calls };
 }
 
-test("prepareReviewRequest builds a deterministic branch review packet", async () => {
-	await withTempDir("review-core-branch-", async (root) => {
-		const promptPath = path.join(root, "review-correctness.md");
-		await fs.writeFile(
-			promptPath,
-			[
-				"---",
-				"description: Review for correctness",
-				"---",
-				"Review the code for correctness.",
-			].join("\n"),
-			"utf8",
-		);
+/** A pi stand-in whose exec() really runs the command, without a display. */
+function realPi(commands: PromptCommand[] = []) {
+	const env = { ...process.env };
+	delete env.DISPLAY;
+	delete env.WAYLAND_DISPLAY;
+	return fakePi(async ({ command, args, cwd }) => {
+		try {
+			const { stdout, stderr } = await execFileAsync(command, args, { cwd, env });
+			return { code: 0, stdout, stderr };
+		} catch (error) {
+			const failure = error as { code?: number; stdout?: string; stderr?: string };
+			return { code: failure.code ?? 1, stdout: failure.stdout ?? "", stderr: failure.stderr ?? "" };
+		}
+	}, commands).pi;
+}
 
-		const pi = {
-			getCommands() {
-				return [
-					{
-						source: "prompt",
-						name: "review-correctness",
-						sourceInfo: {
-							path: promptPath,
-							source: "test",
-							scope: "project",
-							origin: "top-level",
-						},
-					},
-				];
-			},
-			async exec(command: string, args: string[]) {
-				assert.equal(command, "git");
-				if (args[0] === "rev-parse" && args[1] === "--abbrev-ref" && args[2] === "HEAD") {
-					return { code: 0, stdout: "feat/review-core\n", stderr: "" };
-				}
-				if (args[0] === "rev-parse" && args[1] === "--verify" && args[2] === "--quiet") {
-					if (args[3] === "main^{commit}" || args[3] === "feat/review-core^{commit}") {
-						return { code: 0, stdout: "", stderr: "" };
-					}
-				}
-				if (args[0] === "diff" && args[1] === "main...feat/review-core") {
-					return {
-						code: 0,
-						stdout: "diff --git a/file.ts b/file.ts\n+const value = 1;\n",
-						stderr: "",
-					};
-				}
-				if (args[0] === "log" && args[1] === "--oneline" && args[2] === "main..feat/review-core") {
-					return { code: 0, stdout: "abc1234 feat: add value\n", stderr: "" };
-				}
-				throw new Error(`unexpected exec args: ${JSON.stringify(args)}`);
-			},
-		};
+function argValue(args: string[], flag: string): string | undefined {
+	const index = args.indexOf(flag);
+	return index === -1 ? undefined : args[index + 1];
+}
 
-		const prepared = await prepareReviewRequest(pi as never, {
-			scope: { kind: "branch", base: "main" },
-		});
-
-		assert.equal(prepared.branch, "feat/review-core");
-		assert.deepEqual(prepared.activeReviews.map((review) => review.id), ["review-correctness"]);
-		assert.match(prepared.prompt, /Please review the following changes\./);
-		assert.match(prepared.prompt, /### correctness\n\nReview the code for correctness\./);
-		assert.match(prepared.prompt, /Review calibration:/);
-		assert.match(prepared.prompt, /No material issues found/);
-		assert.match(prepared.prompt, /external-system behavior/);
-		assert.match(prepared.prompt, /Missing tests are test-quality gaps/);
-		assert.match(prepared.prompt, /## Diff \(main\.\.\.feat\/review-core\)/);
-		assert.match(prepared.prompt, /diff --git a\/file\.ts b\/file\.ts/);
-		assert.match(prepared.prompt, /## Commit log/);
-		assert.match(prepared.prompt, /abc1234 feat: add value/);
-		assert.match(prepared.prompt, /Write the full review as Markdown to `\.pi\/reviews\/review-/);
-		assert.doesNotMatch(prepared.prompt, /present_review/);
-	});
-});
-
-test("prepareReviewRequest adds browser presentation instructions only when requested", async () => {
-	await withTempDir("review-core-presentation-prompt-", async (root) => {
-		const promptPath = path.join(root, "review-correctness.md");
-		await fs.writeFile(promptPath, "Review the code for correctness.", "utf8");
-
-		const pi = {
-			getCommands() {
-				return [{ source: "prompt", name: "review-correctness", path: promptPath }];
-			},
-			async exec(command: string, args: string[]) {
-				assert.equal(command, "git");
-				if (args[0] === "rev-parse" && args[1] === "--abbrev-ref" && args[2] === "HEAD") {
-					return { code: 0, stdout: "feat/presentation\n", stderr: "" };
-				}
-				if (args[0] === "rev-parse" && args[1] === "--verify" && args[2] === "HEAD") {
-					return { code: 0, stdout: "", stderr: "" };
-				}
-				if (args[0] === "diff") {
-					return { code: 0, stdout: "diff --git a/a.ts b/a.ts\n+ok\n", stderr: "" };
-				}
-				if (args[0] === "ls-files" && args[1] === "--others") {
-					return { code: 0, stdout: "", stderr: "" };
-				}
-				throw new Error(`unexpected exec args: ${JSON.stringify(args)}`);
-			},
-		};
-
-		const sharedToolPrompt = await prepareReviewRequest(pi as never, {
-			scope: { kind: "working-tree" },
-			outputPath: ".pi/reviews/shared.md",
-		});
-		assert.match(sharedToolPrompt.prompt, /Then respond here with a brief summary and the file path\./);
-		assert.doesNotMatch(sharedToolPrompt.prompt, /present_review/);
-
-		const interactivePrompt = await prepareReviewRequest(pi as never, {
-			scope: { kind: "working-tree" },
-			outputPath: ".pi/reviews/interactive.md",
-			presentationToolName: "present_review",
-		});
-		assert.match(interactivePrompt.prompt, /call `present_review` with `\.pi\/reviews\/interactive\.md`/);
-		assert.match(interactivePrompt.prompt, /If presentation is unavailable, continue normally/);
-	});
-});
-
-test("prepareReviewRequest accepts commit refs for branch scope", async () => {
-	await withTempDir("review-core-branch-commit-", async (root) => {
-		const promptPath = path.join(root, "review-correctness.md");
-		await fs.writeFile(
-			promptPath,
-			[
-				"---",
-				"description: Review for correctness",
-				"---",
-				"Review the code for correctness.",
-			].join("\n"),
-			"utf8",
-		);
-
-		const pi = {
-			getCommands() {
-				return [{ source: "prompt", name: "review-correctness", path: promptPath }];
-			},
-			async exec(command: string, args: string[]) {
-				assert.equal(command, "git");
-				if (args[0] === "rev-parse" && args[1] === "--abbrev-ref" && args[2] === "HEAD") {
-					return { code: 0, stdout: "main\n", stderr: "" };
-				}
-				if (args[0] === "rev-parse" && args[1] === "--verify" && args[2] === "--quiet") {
-					if (args[3] === "HEAD^^{commit}" || args[3] === "main^{commit}") {
-						return { code: 0, stdout: "", stderr: "" };
-					}
-				}
-				if (args[0] === "diff" && args[1] === "HEAD^...main") {
-					return {
-						code: 0,
-						stdout: "diff --git a/file.ts b/file.ts\n+const value = 2;\n",
-						stderr: "",
-					};
-				}
-				if (args[0] === "log" && args[1] === "--oneline" && args[2] === "HEAD^..main") {
-					return { code: 0, stdout: "def5678 fix: value 2\n", stderr: "" };
-				}
-				throw new Error(`unexpected exec args: ${JSON.stringify(args)}`);
-			},
-		};
-
-		const prepared = await prepareReviewRequest(pi as never, {
-			scope: { kind: "branch", base: "HEAD^" },
-		});
-
-		assert.match(prepared.prompt, /## Diff \(HEAD\^\.\.\.main\)/);
-		assert.match(prepared.prompt, /\+const value = 2;/);
-	});
-});
-
-test("prepareReviewRequest accepts range expressions for branch scope", async () => {
-	await withTempDir("review-core-branch-range-", async (root) => {
-		const promptPath = path.join(root, "review-correctness.md");
-		await fs.writeFile(
-			promptPath,
-			[
-				"---",
-				"description: Review for correctness",
-				"---",
-				"Review the code for correctness.",
-			].join("\n"),
-			"utf8",
-		);
-
-		const pi = {
-			getCommands() {
-				return [{ source: "prompt", name: "review-correctness", path: promptPath }];
-			},
-			async exec(command: string, args: string[]) {
-				assert.equal(command, "git");
-				if (args[0] === "rev-parse" && args[1] === "--abbrev-ref" && args[2] === "HEAD") {
-					return { code: 0, stdout: "main\n", stderr: "" };
-				}
-				if (args[0] === "rev-parse" && args[1] === "--verify" && args[2] === "--quiet") {
-					if (args[3] === "abc123^{commit}" || args[3] === "def456^{commit}") {
-						return { code: 0, stdout: "", stderr: "" };
-					}
-				}
-				if (args[0] === "diff" && args[1] === "abc123..def456") {
-					return {
-						code: 0,
-						stdout: "diff --git a/file.ts b/file.ts\n+const ranged = true;\n",
-						stderr: "",
-					};
-				}
-				if (args[0] === "log" && args[1] === "--oneline" && args[2] === "abc123..def456") {
-					return { code: 0, stdout: "abc1234 add ranged\n", stderr: "" };
-				}
-				throw new Error(`unexpected exec args: ${JSON.stringify(args)}`);
-			},
-		};
-
-		const prepared = await prepareReviewRequest(pi as never, {
-			scope: { kind: "branch", base: "abc123..def456" },
-		});
-
-		assert.match(prepared.prompt, /## Diff \(abc123\.\.def456\)/);
-		assert.match(prepared.prompt, /\+const ranged = true;/);
-	});
-});
-
-test("prepareReviewRequest accepts revision expressions for branch scope", async () => {
-	await withTempDir("review-core-branch-revision-expression-", async (root) => {
-		const promptPath = path.join(root, "review-correctness.md");
-		await fs.writeFile(
-			promptPath,
-			[
-				"---",
-				"description: Review for correctness",
-				"---",
-				"Review the code for correctness.",
-			].join("\n"),
-			"utf8",
-		);
-
-		const pi = {
-			getCommands() {
-				return [{ source: "prompt", name: "review-correctness", path: promptPath }];
-			},
-			async exec(command: string, args: string[]) {
-				assert.equal(command, "git");
-				if (args[0] === "rev-parse" && args[1] === "--abbrev-ref" && args[2] === "HEAD") {
-					return { code: 0, stdout: "main\n", stderr: "" };
-				}
-				if (args[0] === "rev-parse" && args[1] === "--verify" && args[2] === "--quiet") {
-					if (args[3] === "abc123^!^{commit}") {
-						return { code: 1, stdout: "", stderr: "" };
-					}
-				}
-				if (args[0] === "rev-list" && args[1] === "--max-count=1" && args[2] === "abc123^!") {
-					return { code: 0, stdout: "abc123\n", stderr: "" };
-				}
-				if (args[0] === "diff" && args[1] === "abc123^!") {
-					return {
-						code: 0,
-						stdout: "diff --git a/file.ts b/file.ts\n+const singleCommit = true;\n",
-						stderr: "",
-					};
-				}
-				if (args[0] === "log" && args[1] === "--oneline" && args[2] === "abc123^!") {
-					return { code: 0, stdout: "abc1234 single commit\n", stderr: "" };
-				}
-				throw new Error(`unexpected exec args: ${JSON.stringify(args)}`);
-			},
-		};
-
-		const prepared = await prepareReviewRequest(pi as never, {
-			scope: { kind: "branch", base: "abc123^!" },
-		});
-
-		assert.match(prepared.prompt, /## Diff \(abc123\^!\)/);
-		assert.match(prepared.prompt, /\+const singleCommit = true;/);
-	});
-});
-
-test("prepareReviewRequest rejects unknown refs for branch scope", async () => {
-	await withTempDir("review-core-branch-invalid-ref-", async (root) => {
-		const promptPath = path.join(root, "review-correctness.md");
-		await fs.writeFile(
-			promptPath,
-			[
-				"---",
-				"description: Review for correctness",
-				"---",
-				"Review the code for correctness.",
-			].join("\n"),
-			"utf8",
-		);
-
-		const pi = {
-			getCommands() {
-				return [{ source: "prompt", name: "review-correctness", path: promptPath }];
-			},
-			async exec(command: string, args: string[]) {
-				assert.equal(command, "git");
-				if (args[0] === "rev-parse" && args[1] === "--abbrev-ref" && args[2] === "HEAD") {
-					return { code: 0, stdout: "main\n", stderr: "" };
-				}
-				if (
-					args[0] === "rev-parse" &&
-					args[1] === "--verify" &&
-					args[2] === "--quiet" &&
-					args[3] === "not-a-ref^{commit}"
-				) {
-					return { code: 1, stdout: "", stderr: "" };
-				}
-				if (args[0] === "rev-list" && args[1] === "--max-count=1" && args[2] === "not-a-ref") {
-					return { code: 1, stdout: "", stderr: "fatal: ambiguous argument 'not-a-ref'" };
-				}
-				throw new Error(`unexpected exec args: ${JSON.stringify(args)}`);
-			},
-		};
-
-		await assert.rejects(
-			() =>
-				prepareReviewRequest(pi as never, {
-					scope: { kind: "branch", base: "not-a-ref" },
-				}),
-			/Base ref 'not-a-ref' not found\./,
-		);
-	});
-});
-
-test("prepareReviewRequest builds a complete-codebase review packet for repository scope", async () => {
-	await withTempDir("review-core-repository-", async (root) => {
-		const promptPath = path.join(root, "review-correctness.md");
-		await fs.writeFile(
-			promptPath,
-			[
-				"---",
-				"description: Review for correctness",
-				"---",
-				"Review the code for correctness.",
-			].join("\n"),
-			"utf8",
-		);
-
-		const pi = {
-			getCommands() {
-				return [{ source: "prompt", name: "review-correctness", path: promptPath }];
-			},
-			async exec(command: string, args: string[]) {
-				assert.equal(command, "git");
-				if (args[0] === "rev-parse" && args[1] === "--abbrev-ref" && args[2] === "HEAD") {
-					return { code: 0, stdout: "feat/repository-scope\n", stderr: "" };
-				}
-				if (args.length === 1 && args[0] === "ls-files") {
-					return { code: 0, stdout: "missing-file.ts\n", stderr: "" };
-				}
-				if (args[0] === "ls-files" && args[1] === "--others" && args[2] === "--exclude-standard") {
-					return { code: 0, stdout: "", stderr: "" };
-				}
-				if (
-					args[0] === "ls-files" &&
-					args[1] === "--ignored" &&
-					args[2] === "--exclude-standard" &&
-					args[3] === "--cached" &&
-					args[4] === "--others"
-				) {
-					return { code: 0, stdout: "node_modules/cache.js\n", stderr: "" };
-				}
-				throw new Error(`unexpected exec args: ${JSON.stringify(args)}`);
-			},
-		};
-
-		const prepared = await prepareReviewRequest(pi as never, {
-			scope: { kind: "repository" },
-		});
-
-		assert.match(prepared.prompt, /Please review the complete codebase\./);
-		assert.doesNotMatch(prepared.prompt, /Please review the following changes\./);
-		assert.match(prepared.prompt, /Scope contract:/);
-		assert.match(
-			prepared.prompt,
-			/Do not limit the review to recent commits, branch diffs, or the last commit\./,
-		);
-		assert.match(prepared.prompt, /## Repository inventory/);
-		assert.match(prepared.prompt, /- Files scanned: 1/);
-		assert.match(prepared.prompt, /- Ignored by \.gitignore: 1/);
-		assert.match(prepared.prompt, /- Skipped unreadable files: 1/);
-		assert.match(prepared.prompt, /## Codebase \(repository snapshot\)/);
-	});
-});
-
-test("prepareReviewRequest surfaces repository snapshot truncation before the code fence", async () => {
-	await withTempDir("review-core-repository-truncated-", async (root) => {
-		const promptPath = path.join(root, "review-correctness.md");
-		await fs.writeFile(
-			promptPath,
-			[
-				"---",
-				"description: Review for correctness",
-				"---",
-				"Review the code for correctness.",
-			].join("\n"),
-			"utf8",
-		);
-
-		await fs.writeFile(
-			path.join(root, "big.txt"),
-			"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n".repeat(3000),
-			"utf8",
-		);
-
-		const pi = {
-			getCommands() {
-				return [{ source: "prompt", name: "review-correctness", path: promptPath }];
-			},
-			async exec(command: string, args: string[]) {
-				assert.equal(command, "git");
-				if (args[0] === "rev-parse" && args[1] === "--abbrev-ref" && args[2] === "HEAD") {
-					return { code: 0, stdout: "feat/repository-truncated\n", stderr: "" };
-				}
-				if (args.length === 1 && args[0] === "ls-files") {
-					return { code: 0, stdout: "big.txt\n", stderr: "" };
-				}
-				if (args[0] === "ls-files" && args[1] === "--others" && args[2] === "--exclude-standard") {
-					return { code: 0, stdout: "", stderr: "" };
-				}
-				if (
-					args[0] === "ls-files" &&
-					args[1] === "--ignored" &&
-					args[2] === "--exclude-standard" &&
-					args[3] === "--cached" &&
-					args[4] === "--others"
-				) {
-					return { code: 0, stdout: "", stderr: "" };
-				}
-				throw new Error(`unexpected exec args: ${JSON.stringify(args)}`);
-			},
-		};
-
-		const prepared = await withCwd(root, () =>
-			prepareReviewRequest(pi as never, {
-				scope: { kind: "repository" },
+/** Respond to prepare_review.py the way the script does: write a packet, print a summary. */
+function fakePrepare(packet: string, summary: Record<string, unknown> = {}) {
+	return async ({ args }: ExecCall): Promise<ExecResult> => {
+		const packetPath = argValue(args, "--packet-path");
+		assert.ok(packetPath, "expected --packet-path");
+		await fs.writeFile(packetPath, packet, "utf8");
+		return {
+			code: 0,
+			stdout: JSON.stringify({
+				packet_path: packetPath,
+				review_output_display_path: ".pi/reviews/review-x.md",
+				branch: "feat/x",
+				review_input_label: "main...feat/x",
+				review_input_title: "Diff",
+				rubrics: ["review-correctness"],
+				...summary,
 			}),
-		);
+			stderr: "",
+		};
+	};
+}
 
-		const [beforeCodebaseFence] = prepared.prompt.split("## Codebase (repository snapshot)\n\n```text\n");
-		assert.notEqual(beforeCodebaseFence, prepared.prompt);
-		assert.match(beforeCodebaseFence, /## Truncation notice/);
-		assert.match(beforeCodebaseFence, /Codebase truncated:/);
-		assert.match(beforeCodebaseFence, /Full codebase saved to: .*pi-review-.*\.txt/);
-	});
+test("scopeArgs maps each review scope onto prepare_review.py arguments", () => {
+	assert.deepEqual(scopeArgs({ kind: "working-tree" }), ["--scope", "working-tree"]);
+	assert.deepEqual(scopeArgs({ kind: "repository" }), ["--scope", "repository"]);
+	assert.deepEqual(scopeArgs({ kind: "branch", base: " main ", head: "feat/x" }), [
+		"--scope",
+		"branch",
+		"--base",
+		"main",
+		"--head",
+		"feat/x",
+	]);
+	assert.deepEqual(scopeArgs({ kind: "branch", base: "abc123^!" }), ["--scope", "branch", "--base", "abc123^!"]);
+	assert.deepEqual(scopeArgs({ kind: "pull-request", prRef: "123" }), ["--scope", "pull-request", "--pr", "123"]);
+	assert.throws(() => scopeArgs({ kind: "branch", base: "  " }), /requires a base ref/);
+	assert.throws(() => scopeArgs({ kind: "pull-request", prRef: "" }), /requires a PR ref/);
+});
+
+test("getExtraRubricDirs collects the directories of review prompt templates", () => {
+	const { pi } = fakePi(() => ({ code: 0, stdout: "", stderr: "" }), [
+		{ source: "prompt", name: "review-charm", sourceInfo: { path: "/proj/.pi/prompts/review-charm.md" } },
+		{ source: "prompt", name: "review-docs", sourceInfo: { path: "/proj/.pi/prompts/review-docs.md" } },
+		{ source: "prompt", name: "review-legacy", path: "/home/me/prompts/review-legacy.md" },
+		{ source: "prompt", name: "specwriter", path: "/pkg/pi-prompts/specwriter.md" },
+		{ source: "extension", name: "review-thing", path: "/ext/review-thing.md" },
+		{ source: "prompt", name: "review-pathless" },
+	]);
+
+	assert.deepEqual(getExtraRubricDirs(pi), ["/home/me/prompts", "/proj/.pi/prompts"]);
 });
 
 test("restoreSelection keeps only known review ids and otherwise defaults to all", () => {
 	const reviewTypes: ReviewType[] = [
-		{ id: "review-correctness", label: "correctness", prompt: "..." },
-		{ id: "review-security", label: "security", prompt: "..." },
+		{ id: "review-correctness", label: "correctness", path: "/r/review-correctness.md" },
+		{ id: "review-security", label: "security", path: "/r/review-security.md" },
 	];
 
 	const restored = restoreSelection(reviewTypes, [
@@ -496,202 +145,234 @@ test("restoreSelection keeps only known review ids and otherwise defaults to all
 	assert.deepEqual(Array.from(defaulted).sort(), ["review-correctness", "review-security"]);
 });
 
+test("prepareReviewRequest delegates to prepare_review.py and inlines the packet", async () => {
+	const { pi, calls } = fakePi(fakePrepare("# Code review packet\n\nPACKET BODY\n"), [
+		{ source: "prompt", name: "review-charm", path: "/proj/.pi/prompts/review-charm.md" },
+	]);
 
-test("buildReviewOutputPath sanitizes branch names", () => {
-	const outputPath = __test.buildReviewOutputPath("feat/review core");
-	assert.match(outputPath, /^\.pi[\\/]reviews[\\/]review-/);
-	assert.match(outputPath, /feat-review-core\.md$/);
-});
-
-test("buildReviewHtmlOutputPath derives an html companion next to markdown", () => {
-	assert.equal(
-		__test.buildReviewHtmlOutputPath(path.join(".pi", "reviews", "review-one.md")),
-		path.join(".pi", "reviews", "review-one.html"),
-	);
-	assert.equal(
-		__test.buildReviewHtmlOutputPath(path.join(".pi", "reviews", "review-two.markdown")),
-		path.join(".pi", "reviews", "review-two.html"),
-	);
-	assert.equal(
-		__test.buildReviewHtmlOutputPath(path.join(".pi", "reviews", "review-three")),
-		path.join(".pi", "reviews", "review-three.html"),
-	);
-});
-
-test("renderReviewMarkdownToHtml escapes raw html and strips unsafe links", () => {
-	const html = __test.renderReviewMarkdownToHtml(
-		[
-			"# Review <Result>",
-			"",
-			"<script>alert('x')</script>",
-			"",
-			"[unsafe](javascript:alert(1)) and [safe](https://example.com)",
-			"",
-			"```html",
-			"<div>code is escaped by marked</div>",
-			"```",
-		].join("\n"),
-	);
-
-	assert.match(html, /<!doctype html>/);
-	assert.match(html, /<title>Review &lt;Result&gt;<\/title>/);
-	assert.match(html, /&lt;script&gt;alert\(&#39;x&#39;\)&lt;\/script&gt;/);
-	assert.doesNotMatch(html, /<script\b/i);
-	assert.doesNotMatch(html, /href="javascript:/i);
-	assert.match(html, /<a href="https:\/\/example\.com">safe<\/a>/);
-});
-
-test("browser detection requires UI, GUI, and a browser", async () => {
-	let execCalls = 0;
-	const pi = {
-		async exec(command: string, args: string[]) {
-			execCalls += 1;
-			assert.deepEqual(args, ["--version"]);
-			return command === "/custom/firefox"
-				? { code: 0, stdout: "Mozilla Firefox", stderr: "" }
-					: { code: 1, stdout: "", stderr: "missing" };
-		},
-	};
-
-	assert.equal(__test.hasGraphicalEnvironment({}, "linux"), false);
-	assert.equal(__test.hasGraphicalEnvironment({ WAYLAND_DISPLAY: "wayland-0" }, "linux"), true);
-
-	const noUi = await __test.detectReviewBrowserAvailability(pi as never, {
-		hasUI: false,
-		env: { DISPLAY: ":1", FIREFOX_BIN: "/custom/firefox" },
-		platform: "linux",
+	const prepared = await prepareReviewRequest(pi, {
+		scope: { kind: "branch", base: "main", head: "feat/x" },
+		reviewIds: ["review-correctness", " "],
+		cwd: "/proj/sub",
 	});
-	assert.deepEqual(noUi, {
-		available: false,
+
+	assert.equal(calls.length, 1);
+	const [{ command, args, cwd }] = calls;
+	assert.equal(command, "python3");
+	assert.equal(cwd, "/proj/sub");
+	assert.equal(args[0], PREPARE_REVIEW_SCRIPT);
+	assert.deepEqual(args.slice(1, 7), ["--scope", "branch", "--base", "main", "--head", "feat/x"]);
+	assert.equal(argValue(args, "--rubric-dir"), "/proj/.pi/prompts");
+	assert.equal(argValue(args, "--rubrics"), "review-correctness");
+	assert.equal(argValue(args, "--review-dir"), path.join(".pi", "reviews"));
+	assert.equal(argValue(args, "--cwd"), "/proj/sub");
+	assert.ok(args.includes("--json"));
+	assert.ok(!args.includes("--review-output"));
+
+	assert.equal(prepared.branch, "feat/x");
+	assert.deepEqual(prepared.reviewIds, ["review-correctness"]);
+	assert.equal(prepared.reviewInputLabel, "main...feat/x");
+	assert.equal(prepared.outputPath, ".pi/reviews/review-x.md");
+	assert.match(prepared.prompt, /^Please perform the code review described in the packet below\./);
+	assert.match(prepared.prompt, /# Code review packet\n\nPACKET BODY/);
+	assert.doesNotMatch(prepared.prompt, /present_review/);
+
+	const packetPath = argValue(args, "--packet-path");
+	assert.ok(packetPath && !existsSync(path.dirname(packetPath)), "scratch packet directory should be removed");
+});
+
+test("prepareReviewRequest defaults to all rubrics and honours an explicit output path", async () => {
+	const { pi, calls } = fakePi(fakePrepare("packet", { review_output_display_path: "out/review.md" }));
+
+	const prepared = await prepareReviewRequest(pi, {
+		scope: { kind: "working-tree" },
+		outputPath: " out/review.md ",
+	});
+
+	const { args, cwd } = calls[0];
+	assert.equal(cwd, undefined);
+	assert.ok(!args.includes("--rubrics"));
+	assert.ok(!args.includes("--rubric-dir"));
+	assert.ok(!args.includes("--review-dir"));
+	assert.ok(!args.includes("--cwd"));
+	assert.equal(argValue(args, "--review-output"), "out/review.md");
+	assert.equal(prepared.outputPath, "out/review.md");
+});
+
+test("prepareReviewRequest adds browser presentation instructions only when requested", async () => {
+	const { pi } = fakePi(fakePrepare("packet"));
+
+	const prepared = await prepareReviewRequest(pi, {
+		scope: { kind: "working-tree" },
+		presentationToolName: "present_review",
+	});
+
+	assert.match(
+		prepared.prompt,
+		/After writing the Markdown report, call `present_review` with `\.pi\/reviews\/review-x\.md`/,
+	);
+	assert.ok(prepared.prompt.endsWith("\n\npacket"), "the packet should follow the presentation note");
+});
+
+test("prepareReviewRequest surfaces script errors without the script prefix", async () => {
+	const { pi, calls } = fakePi(() => ({
+		code: 1,
+		stdout: "",
+		stderr: "prepare_review.py: error: Base ref not found: nope\n",
+	}));
+
+	await assert.rejects(
+		prepareReviewRequest(pi, { scope: { kind: "branch", base: "nope" } }),
+		(error: Error) => error.message === "Base ref not found: nope",
+	);
+	const packetPath = argValue(calls[0].args, "--packet-path");
+	assert.ok(packetPath && !existsSync(path.dirname(packetPath)));
+});
+
+test("presentReviewMarkdown skips the script entirely without a UI", async () => {
+	const { pi, calls } = fakePi(() => {
+		throw new Error("exec should not be called");
+	});
+
+	const result = await presentReviewMarkdown(pi, { reviewPath: "review.md", cwd: "/proj", hasUI: false });
+
+	assert.equal(calls.length, 0);
+	assert.deepEqual(result, {
+		presented: false,
 		reason: "no-ui",
+		markdownPath: "/proj/review.md",
 		message: "Review presentation skipped because this session has no interactive UI.",
 	});
-
-	const noGui = await __test.detectReviewBrowserAvailability(pi as never, {
-		hasUI: true,
-		env: { FIREFOX_BIN: "/custom/firefox" },
-		platform: "linux",
-	});
-	assert.equal(noGui.available, false);
-	if (!noGui.available) assert.equal(noGui.reason, "no-gui");
-
-	const missing = await __test.detectReviewBrowserAvailability(
-		{
-			async exec() {
-				return { code: 1, stdout: "", stderr: "missing" };
-			},
-		} as never,
-		{
-			hasUI: true,
-			env: { DISPLAY: ":1" },
-			platform: "linux",
-		},
-	);
-	assert.equal(missing.available, false);
-	if (!missing.available) {
-		assert.equal(missing.reason, "browser-not-found");
-		assert.deepEqual(missing.triedCommands, ["xdg-open", "firefox", "firefox-esr"]);
-	}
-
-	const available = await __test.detectReviewBrowserAvailability(pi as never, {
-		hasUI: true,
-		env: { DISPLAY: ":1", FIREFOX_BIN: "/custom/firefox" },
-		platform: "linux",
-	});
-	assert.deepEqual(available, { available: true, browserCommand: "/custom/firefox" });
-	// xdg-open is probed first and fails; /custom/firefox then succeeds.
-	assert.equal(execCalls, 2);
 });
 
-test("presentReviewMarkdown reports no-gui without opening a browser", async () => {
-	await withTempDir("review-present-fallback-", async (root) => {
-		const markdownPath = path.join(root, "review.md");
-		await fs.writeFile(markdownPath, "# Review\n", "utf8");
-		let opened = false;
-		const pi = {
-			async exec() {
-				throw new Error("browser should not be probed without a GUI");
-			},
-		};
+test("presentReviewMarkdown maps present_review.py results", async () => {
+	const summary = { markdown_path: "/proj/review.md", html_path: "/proj/review.html" };
+	const opened = fakePi(() => ({
+		code: 0,
+		stdout: JSON.stringify({ ...summary, opened: true, reason: null, message: "Opened review in browser." }),
+		stderr: "",
+	}));
 
-		const result = await __test.presentReviewMarkdown(pi as never, {
-			reviewPath: markdownPath,
-			env: {},
-			platform: "linux",
-			hasUI: true,
-			openBrowser: () => {
-				opened = true;
-			},
-		});
+	const presented = await presentReviewMarkdown(opened.pi, { reviewPath: "review.md", cwd: "/proj" });
 
-		assert.equal(result.presented, false);
-		if (!result.presented) assert.equal(result.reason, "no-gui");
-		assert.equal(opened, false);
-		// Browser path returns before writing HTML when no GUI is available.
-		await assert.rejects(() => fs.stat(path.join(root, "review.html")), /ENOENT/);
-	});
+	assert.deepEqual(opened.calls[0].args, [PRESENT_REVIEW_SCRIPT, "/proj/review.md", "--json"]);
+	assert.equal(presented.presented, true);
+	assert.equal(presented.htmlPath, "/proj/review.html");
+
+	const failed = fakePi(() => ({
+		code: 0,
+		stdout: JSON.stringify({ ...summary, opened: false, reason: "open-failed", message: "Could not open." }),
+		stderr: "",
+	}));
+	const notPresented = await presentReviewMarkdown(failed.pi, { reviewPath: "/proj/review.md" });
+	assert.equal(notPresented.presented, false);
+	assert.equal(!notPresented.presented && notPresented.reason, "open-failed");
+	assert.equal(notPresented.htmlPath, "/proj/review.html");
+	assert.match(notPresented.message, /browser was not opened: Could not open\./);
+
+	await assert.rejects(presentReviewMarkdown(opened.pi, { reviewPath: "  " }), /path is required/);
 });
 
-test("presentReviewMarkdown reports open failures after writing html", async () => {
-	await withTempDir("review-present-open-failed-", async (root) => {
-		const markdownPath = path.join(root, "review.md");
-		await fs.writeFile(markdownPath, "# Review\n", "utf8");
-		const pi = {
-			async exec() {
-				return { code: 0, stdout: "Mozilla Firefox", stderr: "" };
-			},
-		};
+// The tests below run the real scripts, so they catch drift between this
+// extension and the reviewskill engine it delegates to.
 
-		const result = await __test.presentReviewMarkdown(pi as never, {
-			reviewPath: markdownPath,
-			env: { DISPLAY: ":1" },
-			platform: "linux",
-			hasUI: true,
-			openBrowser: () => {
-				throw new Error("spawn failed");
-			},
-		});
+async function git(cwd: string, ...args: string[]): Promise<void> {
+	await execFileAsync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", ...args], { cwd });
+}
 
-		assert.equal(result.presented, false);
-		if (!result.presented) {
-			assert.equal(result.reason, "open-failed");
-			assert.equal(result.htmlPath, path.join(root, "review.html"));
-		}
-		await fs.stat(path.join(root, "review.html"));
+async function makeRepo(root: string): Promise<void> {
+	await git(root, "init", "-q", "-b", "main");
+	await fs.writeFile(path.join(root, "app.py"), "value = 1\n", "utf8");
+	await git(root, "add", ".");
+	await git(root, "commit", "-q", "-m", "initial");
+	await git(root, "checkout", "-q", "-b", "feat/change");
+	await fs.writeFile(path.join(root, "app.py"), "value = 2\n", "utf8");
+	await git(root, "commit", "-q", "-am", "feat: change value");
+}
+
+test("loadReviewTypes lists bundled rubrics plus prompt-template rubrics", async () => {
+	await withTempDir("review-ext-rubrics-", async (root) => {
+		const custom = path.join(root, "review-charm.md");
+		await fs.writeFile(custom, "---\ndescription: Charm review\n---\nCheck the charm.\n", "utf8");
+		const pi = realPi([{ source: "prompt", name: "review-charm", path: custom }]);
+
+		const reviewTypes = await loadReviewTypes(pi);
+
+		const ids = reviewTypes.map((review) => review.id);
+		assert.ok(ids.includes("review-correctness"));
+		assert.ok(ids.includes("review-charm"));
+		assert.deepEqual(ids, [...ids].sort());
+		const charm = reviewTypes.find((review) => review.id === "review-charm");
+		assert.equal(charm?.label, "charm");
+		assert.equal(charm?.path, await fs.realpath(custom));
 	});
 });
 
-test("presentReviewMarkdown writes html and opens a browser", async () => {
-	await withTempDir("review-present-success-", async (root) => {
-		const markdownPath = path.join(root, "review.md");
-		await fs.writeFile(markdownPath, "# Review\n\nLooks good.", "utf8");
-		let opened: { command: string; htmlPath: string } | undefined;
-		const pi = {
-			async exec(command: string, args: string[]) {
-				assert.equal(command, "xdg-open");
-				assert.deepEqual(args, ["--version"]);
-				return { code: 0, stdout: "xdg-open", stderr: "" };
-			},
-		};
+test("prepareReviewRequest builds a branch review packet with the real engine", async () => {
+	await withTempDir("review-ext-repo-", async (root) => {
+		await makeRepo(root);
 
-		const result = await __test.presentReviewMarkdown(pi as never, {
-			reviewPath: "review.md",
+		const prepared = await prepareReviewRequest(realPi(), {
+			scope: { kind: "branch", base: "main" },
+			reviewIds: ["review-correctness", "review-wiring"],
+			presentationToolName: "present_review",
 			cwd: root,
-			env: { DISPLAY: ":1" },
-			platform: "linux",
-			hasUI: true,
-			openBrowser: (command, htmlPath) => {
-				opened = { command, htmlPath };
-			},
 		});
 
-		assert.equal(result.presented, true);
-		assert.equal(opened?.command, "xdg-open");
-		assert.equal(opened?.htmlPath, path.join(root, "review.html"));
-		const html = await fs.readFile(path.join(root, "review.html"), "utf8");
-		assert.match(html, /<h1>Review<\/h1>/);
+		assert.equal(prepared.branch, "feat/change");
+		assert.deepEqual(prepared.reviewIds, ["review-correctness", "review-wiring"]);
+		assert.equal(prepared.reviewInputLabel, "main...feat/change");
+		assert.equal(prepared.reviewInputTitle, "Diff");
+		assert.match(prepared.outputPath, /^\.pi\/reviews\/review-.*-feat-change\.md$/);
+		assert.match(prepared.prompt, /call `present_review` with `\.pi\/reviews\/review-/);
+		assert.match(prepared.prompt, /Active rubrics: review-correctness, review-wiring\n/);
+		assert.match(prepared.prompt, /Only the rubrics listed above are active/);
+		assert.match(prepared.prompt, /### correctness\n/);
+		assert.doesNotMatch(prepared.prompt, /### security\n/);
+		assert.match(prepared.prompt, /Review calibration:/);
+		assert.match(prepared.prompt, /## Commit log/);
+		assert.match(prepared.prompt, /feat: change value/);
+		assert.match(prepared.prompt, /## Diff \(main\.\.\.feat\/change\)/);
+		assert.match(prepared.prompt, /\+value = 2/);
+		assert.ok(existsSync(path.join(root, ".pi", "reviews")), "report directory should exist");
 	});
 });
 
+test("prepareReviewRequest reports unknown refs and rubrics from the real engine", async () => {
+	await withTempDir("review-ext-errors-", async (root) => {
+		await makeRepo(root);
+		const pi = realPi();
 
+		await assert.rejects(
+			prepareReviewRequest(pi, { scope: { kind: "branch", base: "no-such-ref" }, cwd: root }),
+			/not found: no-such-ref/,
+		);
+		await assert.rejects(
+			prepareReviewRequest(pi, { scope: { kind: "working-tree" }, reviewIds: ["review-nope"], cwd: root }),
+			/Unknown rubric 'review-nope'/,
+		);
+		await assert.rejects(
+			prepareReviewRequest(pi, { scope: { kind: "working-tree" }, cwd: root }),
+			/No review input detected/,
+		);
+	});
+});
 
+// Linux only: elsewhere the script cannot be told there is no display, and a
+// browser would open.
+const linuxOnly = { skip: process.platform !== "linux" };
+
+test("presentReviewMarkdown renders html with the real engine and reports the missing display", linuxOnly, async () => {
+	await withTempDir("review-ext-present-", async (root) => {
+		await fs.writeFile(path.join(root, "review.md"), "# Review: demo\n\n- uses `code` and <b>raw</b>\n", "utf8");
+
+		const result = await presentReviewMarkdown(realPi(), { reviewPath: "review.md", cwd: root });
+
+		assert.equal(result.presented, false);
+		assert.equal(!result.presented && result.reason, "no-gui");
+		const html = await fs.readFile(path.join(root, "review.html"), "utf8");
+		assert.match(html, /<title>Review: demo<\/title>/);
+		assert.match(html, /<code>code<\/code>/);
+		assert.match(html, /&lt;b&gt;raw&lt;\/b&gt;/);
+	});
+});
