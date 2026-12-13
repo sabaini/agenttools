@@ -18,7 +18,7 @@ If the user did not specify what to review, ask a short clarification. Preserve 
 - GitHub pull request: PR number, URL, or other ref accepted by `gh pr view` / `gh pr diff`.
 - Repository: complete tracked + untracked repository snapshot, excluding `.gitignored` files.
 
-Do not ask the user to select rubrics. This skill always reviews with all rubrics in `rubrics/`.
+Do not ask the user to select rubrics. Review with all rubrics in `rubrics/` unless the user names specific rubrics or a directory of extra rubrics; then pass `--rubrics` or `--rubric-dir`.
 
 ## Prepare the review packet
 
@@ -57,8 +57,12 @@ python3 <skill-dir>/scripts/prepare_review.py --scope working-tree \
 Useful options:
 
 - `--cwd PATH`: directory inside the target git repository.
+- `--rubrics IDS`: comma-separated rubric ids to apply instead of all, for example `correctness,security`.
+- `--rubric-dir DIR`: extra directory of `review-*.md` rubrics, repeatable. A rubric there replaces a bundled one with the same id.
+- `--list-rubrics`: list the available rubrics and exit.
 - `--packet-path PATH`: where to write the packet Markdown.
 - `--review-output PATH`: path the packet instructs you to use for the final review report.
+- `--review-dir DIR`: directory for the default-named report when `--review-output` is not given (default `.agent/reviews`).
 - `--max-lines N` and `--max-bytes N`: packet input truncation limits.
 - `--json`: print a machine-readable summary.
 
@@ -75,7 +79,7 @@ If the packet contains a truncation notice with a full-input path, read that ful
 
 Review expectations:
 
-- Use all bundled rubrics.
+- Use every rubric the packet lists as active.
 - Prioritize concrete, actionable defects over style-only nits.
 - Cite evidence from the packet: file names, functions, diff hunks, PR context, or commit log.
 - Do not invent findings. If no material issue exists for a rubric, do not force one.
@@ -89,7 +93,7 @@ Do this if a browser and GUI is on the PATH. After writing the Markdown review r
 python3 <skill-dir>/scripts/present_review.py <review-report.md>
 ```
 
-This writes a sibling `.html` file with a small dependency-free renderer and attempts to open it in the default browser when a GUI is available.
+This writes a sibling `.html` file with a small dependency-free renderer and attempts to open it in the default browser when a GUI is available. Add `--json` for a machine-readable result.
 
 Options:
 

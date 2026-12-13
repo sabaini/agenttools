@@ -11,7 +11,7 @@ This package currently exposes these pi commands:
 - `/spectorator`
 - `/gh-faults`
 
-It also exposes review prompt templates from `pi-prompts/` and shared skills from `skills/`.
+It also exposes prompt templates from `pi-prompts/` and shared skills from `skills/`.
 
 ## Pi package usage
 
@@ -57,15 +57,19 @@ Examples:
 
 ## Review skill
 
-`skills/reviewskill` is a pure Agent Skills-compatible review workflow for harnesses that cannot load the Pi `/review` extension. It uses dependency-free Python scripts to prepare deterministic review packets for working-tree, branch/range, GitHub PR, or whole-repository scopes. All bundled review rubrics are always enabled.
+`skills/reviewskill` is the review engine and works in any Agent Skills-compatible harness. Its dependency-free Python scripts prepare deterministic review packets for working-tree, branch/range, GitHub PR, or whole-repository scopes. The rubrics live in `skills/reviewskill/rubrics/`; all are applied unless `--rubrics` selects a subset, and `--rubric-dir` adds or overrides rubrics from another directory.
 
 Optional browser presentation is available via `skills/reviewskill/scripts/present_review.py`, which renders a Markdown review report to a sibling HTML file and opens it when a GUI/browser is available.
 
+Run the engine's tests with `npm run test:py`.
+
 ## Review extension
 
-The review extension also registers a shared `prepare_review` tool. `/review` uses the same core review-preparation logic as the tool.
+The Pi `/review` extension is a thin front end over the review skill: it provides the rubric, scope, and pull-request pickers, then runs `prepare_review.py` and hands the resulting packet to the agent. It needs `python3` on the PATH. The extension also registers a `prepare_review` tool that runs the same script.
 
-Interactive `/review` prompts ask the agent to call `present_review` after writing the Markdown review. If the session has a GUI and Firefox is available, the tool renders a sibling `.html` file and opens it in Firefox. If not, behavior falls back to the existing Markdown summary/path response.
+`review-*` prompt templates from your user or project prompt directories are passed to the engine as extra rubric directories, so they show up in the `/review` picker next to the bundled rubrics. Reports are written to `.pi/reviews/`.
+
+Interactive `/review` prompts ask the agent to call `present_review` after writing the Markdown review. If the session has a UI and a graphical environment, the tool runs `present_review.py`, which renders a sibling `.html` file and opens it in the default browser. If not, behavior falls back to the Markdown summary/path response.
 
 Branch-scoped reviews accept any valid git ref (branch/tag/commit) for `base` and `head`. You can also pass a revision expression in `base` (for example `base..head`, `base...head`, or single-commit selectors like `abc123^!`) when using `/review` custom range mode or `prepare_review` branch scope.
 
