@@ -22,6 +22,8 @@ Which model does which job is the `MODELS` constant at the top of the file.
 
 Input: `project` (the folder of a project registered in T3 Code) and `workItem` are required. Optional: `baseRef`, `startFromOrigin`, `targetBranch`, `branch`, `prBaseRepo`, `issueUrl`, and `approvePlan` (`false` skips the plan question).
 
+The defaults of `startFromOrigin` and `targetBranch` depend on where `baseRef` lives, and the first step asks git in the project folder: a name that is a local branch is local, and any other name is `<remote>/<branch>` when it begins with the name of a remote. With a project given as an id there is no folder to ask in, and a name with a slash is read as `<remote>/<branch>`.
+
 ## Checks
 
 Run both from `apps/server` of a t3code checkout. They use that checkout's engine and installed packages.

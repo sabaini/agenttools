@@ -91,6 +91,14 @@ const ShipFacts = Schema.Struct({
   unreviewedStat: Schema.String,
 });
 
+// Where the base ref lives, as git says.
+const BaseRef = Schema.Struct({
+  // The remote the base is a branch of, or null for a base that is local to the repository.
+  remote: Schema.NullOr(Schema.String),
+  // The base without the remote's name.
+  branch: Schema.String,
+});
+
 // The commit to ship, set against the branch it will land on.
 const TargetCheck = Schema.Struct({
   ref: Schema.String,
@@ -216,13 +224,12 @@ const listIssues = (issues: ReadonlyArray<typeof ReviewIssue.Type>) =>
     )
     .join("\n");
 
-const defaultTargetBranch = (baseRef: string, fromRemote: boolean) => {
-  if (!fromRemote) return baseRef;
+// Without a folder to ask git in, the name is all there is: one with a slash reads as `<remote>/<branch>`.
+const baseByName = (baseRef: string): typeof BaseRef.Type => {
   const slash = baseRef.indexOf("/");
-  if (slash > 0 && slash < baseRef.length - 1) {
-    return baseRef.slice(slash + 1);
-  }
-  return baseRef;
+  return slash > 0 && slash < baseRef.length - 1
+    ? { remote: baseRef.slice(0, slash), branch: baseRef.slice(slash + 1) }
+    : { remote: null, branch: baseRef };
 };
 
 const isValidHttpUrl = (value: string) => {
@@ -282,6 +289,25 @@ const gitAnswer = (cwd: string, args: ReadonlyArray<string>) =>
       }
     },
     catch: (cause) => gitFailure(cwd, args, cause),
+  });
+
+// A slash does not tell a branch of a remote from a local one: `origin/main` is the first, and
+// `feat/planner` can be either. So git is asked, by the rule T3 Code follows when it starts a
+// worktree: a name that is a local branch is local, and any other name is `<remote>/<branch>` if it
+// begins with the name of one of the repository's remotes.
+const readBase = (cwd: string, baseRef: string) =>
+  Effect.gen(function* () {
+    const local: typeof BaseRef.Type = { remote: null, branch: baseRef };
+    const head = `refs/heads/${baseRef}`;
+    // The pattern also lists the branches below that name, so look for the name itself.
+    const heads = yield* git(cwd, ["for-each-ref", "--format=%(refname)", head]);
+    if (heads.split("\n").includes(head)) return local;
+    const remotes = (yield* git(cwd, ["remote"])).split("\n").filter((name) => name !== "");
+    // The longest name first: the name of a remote can hold a slash as well.
+    const remote = remotes
+      .sort((left, right) => right.length - left.length)
+      .find((name) => baseRef.length > name.length + 1 && baseRef.startsWith(`${name}/`));
+    return remote === undefined ? local : { remote, branch: baseRef.slice(remote.length + 1) };
   });
 
 const verifyLinkedWorktree = (candidatePath: string, projectInput: string) =>
@@ -430,16 +456,14 @@ const readShipFacts = (cwd: string, diffBase: string, reviewedSha: string, headS
 // Fetches the branch the work will land on, counts what it gained, and tries the merge without touching a worktree.
 const checkTarget = (cwd: string, baseRef: string, targetBranch: string, headSha: string) =>
   Effect.gen(function* () {
-    const remotes = (yield* git(cwd, ["remote"])).split("\n").filter((name) => name !== "");
-    const slash = baseRef.indexOf("/");
-    const remote =
-      slash > 0 && remotes.includes(baseRef.slice(0, slash)) ? baseRef.slice(0, slash) : undefined;
+    // The target is a branch of the base's remote, or a local branch when the base is local.
+    const { remote } = yield* readBase(cwd, baseRef);
     const branch =
-      remote !== undefined && targetBranch.startsWith(`${remote}/`)
+      remote !== null && targetBranch.startsWith(`${remote}/`)
         ? targetBranch.slice(remote.length + 1)
         : targetBranch;
     let targetSha = "";
-    if (remote === undefined) {
+    if (remote === null) {
       targetSha = yield* git(cwd, ["rev-parse", "--verify", `${branch}^{commit}`]);
     } else {
       yield* git(cwd, ["fetch", "--no-tags", remote, branch], true);
@@ -462,8 +486,8 @@ const checkTarget = (cwd: string, baseRef: string, targetBranch: string, headSha
       if (!trial.yes) conflicts = trial.stdout.split("\n").slice(1).filter((line) => line !== "");
     }
     return {
-      ref: remote === undefined ? branch : `${remote}/${branch}`,
-      fetched: remote !== undefined,
+      ref: remote === null ? branch : `${remote}/${branch}`,
+      fetched: remote !== null,
       targetSha,
       behind,
       mergesCleanly,
@@ -576,7 +600,7 @@ const developImplement = workflow(
 workflow(
   "develop",
   {
-    version: 3,
+    version: 4,
     payload: DevelopInput,
     returns: FinalReport,
     asks: {
@@ -588,8 +612,6 @@ workflow(
   },
   Effect.fn(function* (input) {
     const baseRef = input.baseRef ?? "origin/main";
-    const startFromOrigin = input.startFromOrigin ?? baseRef.includes("/");
-    const targetBranch = input.targetBranch ?? defaultTargetBranch(baseRef, startFromOrigin);
     // A person approves the plan before the implementers start, unless the run is handed off.
     const approvePlan = input.approvePlan ?? true;
     yield* tags(["develop"]);
@@ -600,6 +622,15 @@ workflow(
       }
       yield* subject(input.issueUrl);
     }
+
+    // Whether the base is a branch of a remote decides two defaults: fetching it before the
+    // architect starts, and the branch the work is to land on. A project given as an id leaves no
+    // folder to ask git in before the first agent has a worktree, so there the name decides.
+    const base = path.isAbsolute(input.project)
+      ? yield* step("resolve-base", { returns: BaseRef }, readBase(input.project, baseRef))
+      : baseByName(baseRef);
+    const startFromOrigin = input.startFromOrigin ?? (base.remote !== null);
+    const targetBranch = input.targetBranch ?? base.branch;
 
     const clarifications: Array<string> = [];
     const maxClarificationRounds = 3;

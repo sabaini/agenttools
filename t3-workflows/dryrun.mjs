@@ -1,4 +1,4 @@
-// Dry run of develop.ts (version 3) through the real workflow engine, with scripted agents and real git in
+// Dry run of develop.ts (version 4) through the real workflow engine, with scripted agents and real git in
 // scratch repositories. Run from apps/server of a t3code checkout: the engine is read from there, and
 // code given to --eval resolves bare imports from the current directory.
 //   node --input-type=module --eval "$(cat dryrun.mjs)" <develop.ts> <new empty work dir> [all | part of a scenario name] [--show]
@@ -48,7 +48,10 @@ const WorkflowRuntime = await import(`${src}workflows/WorkflowRuntime.ts`);
 const Workflows = await import(`${src}workflows/Workflows.ts`);
 
 // Scratch repositories must not read the developer's git settings, sign commits or ask for anything.
+// A folder in the work dir that is no repository must not count as part of one further up.
+fs.mkdirSync(workDir, { recursive: true });
 Object.assign(process.env, {
+  GIT_CEILING_DIRECTORIES: fs.realpathSync(workDir),
   GIT_CONFIG_GLOBAL: "/dev/null",
   GIT_CONFIG_SYSTEM: "/dev/null",
   GIT_AUTHOR_NAME: "dry run",
@@ -67,6 +70,14 @@ const commit = (dir, message) => {
   return sh(dir, "rev-parse", "HEAD");
 };
 const head = (dir) => sh(dir, "rev-parse", "HEAD");
+const contains = (dir, sha) => {
+  try {
+    sh(dir, "merge-base", "--is-ancestor", sha, "HEAD");
+    return true;
+  } catch {
+    return false;
+  }
+};
 const remoteHead = (world, branch) =>
   sh(world.project, "ls-remote", world.origin, `refs/heads/${branch}`).split(/\s+/)[0] ?? "";
 
@@ -270,7 +281,7 @@ const ended = ["completed", "stopped", "skipped", "cancelled"];
 
 const drive = (workflows, sc, payload) =>
   Effect.gen(function* () {
-    scenarioByProject.set(sc.world.project, sc);
+    scenarioByProject.set(payload.project ?? sc.world.project, sc);
     const { runId } = yield* workflows.start(
       "develop",
       { project: sc.world.project, workItem: "Add a greeting to a.txt and b.txt.", ...payload },
@@ -644,11 +655,12 @@ scenario("s13-local-base", "a local base branch with no remote in its name, whic
   },
 });
 
-scenario("s14-remote-ref-as-target", "baseRef origin/main with startFromOrigin false makes the target branch 'origin/main'", {
-  payload: { baseRef: "origin/main", startFromOrigin: false },
+scenario("s14-remote-ref-as-target", "the target branch is given with the remote's name, as 'origin/main'", {
+  payload: { baseRef: "origin/main", startFromOrigin: false, targetBranch: "origin/main" },
   answers: { "approve-ship": { choice: "keep-local" } },
   check: (t, sc, run) => {
     t.equal("run status", run.status, "completed");
+    t.includes("the plan question shows the target as it was given", t.question("approve-plan/1").data.body, "Base `origin/main`, target `origin/main`.");
     t.equal("the remote's name is taken off before the fetch", `${t.step("target-check").outcome} ${t.step("target-check").value?.ref}`, "done origin/main");
   },
 });
@@ -1204,6 +1216,150 @@ scenario("s39-go-with-a-note", "the person approves the plan and adds a note", {
   },
 });
 
+// ---------------------------------------------------------------- version 4: where the base lives
+
+// It decides two defaults: whether the architect's worktree starts from a fetch, and which branch
+// the work is to land on.
+const startOf = (t) => {
+  const workspace = t.call("plan/1").launch?.workspace;
+  return `${workspace?.baseRef} ${workspace?.startFromOrigin}`;
+};
+const baseOf = (t) => JSON.stringify(t.step("resolve-base"));
+const targetOf = (t) => {
+  const target = t.step("target-check");
+  return `${target.outcome} ${target.value?.ref} ${target.value?.fetched}`;
+};
+
+scenario("s40-local-base-with-slash", "a local base branch with a slash in its name, ahead of the remote, and no other base input", {
+  setup: (world) => {
+    sh(world.project, "checkout", "-q", "-b", "feat/planner");
+    write(world.project, "plan.txt", "not pushed\n");
+    world.notPushed = commit(world.project, "a commit the remote does not have");
+    sh(world.project, "checkout", "-q", "main");
+  },
+  payload: { baseRef: "feat/planner" },
+  answers: { "approve-ship": { choice: "push-and-open-pr" } },
+  check: (t, sc, run) => {
+    t.equal("run status", run.status, "completed");
+    t.equal("git says the base is a local branch", baseOf(t), '{"remote":null,"branch":"feat/planner"}');
+    t.equal("the architect's worktree starts from it without a fetch", startOf(t), "feat/planner false");
+    t.equal("and holds the commit the remote does not have", contains(t.integration(), sc.world.notPushed), true);
+    t.includes("the plan question names the whole branch as the target", t.question("approve-plan/1").data.body, "Base `feat/planner`, target `feat/planner`.");
+    t.equal("the target is checked as a local branch", targetOf(t), "done feat/planner false");
+    t.includes("the ship choice names it", t.question("approve-ship").choiceDetails?.find((detail) => detail.value === "push-and-open-pr")?.description ?? "", "open a PR targeting feat/planner.");
+    t.includes("and so does the ship brief", t.call("ship").prompt, "targeting `feat/planner`.");
+  },
+});
+
+scenario("s41-default-base", "no base in the input: origin/main, fetched first, target main", {
+  answers: { "approve-ship": { choice: "keep-local" } },
+  check: (t, sc, run) => {
+    t.equal("run status", run.status, "completed");
+    t.equal("git says the base is a branch of the remote", baseOf(t), '{"remote":"origin","branch":"main"}');
+    t.equal("the architect's worktree starts from a fetch", startOf(t), "origin/main true");
+    t.includes("the plan question names the target without the remote", t.question("approve-plan/1").data.body, "Base `origin/main`, target `main`.");
+    t.equal("the target is fetched from the remote", targetOf(t), "done origin/main true");
+  },
+});
+
+scenario("s42-remote-base-with-slash", "a branch of the remote with a slash in its name, and no local branch of that name", {
+  setup: (world) => {
+    sh(world.project, "checkout", "-q", "-b", "release/1.2");
+    write(world.project, "release.txt", "1.2\n");
+    commit(world.project, "start the release branch");
+    sh(world.project, "push", "-q", "origin", "release/1.2");
+    sh(world.project, "checkout", "-q", "main");
+    sh(world.project, "branch", "-q", "-D", "release/1.2");
+  },
+  payload: { baseRef: "origin/release/1.2" },
+  answers: { "approve-ship": { choice: "keep-local" } },
+  check: (t, sc, run) => {
+    t.equal("run status", run.status, "completed");
+    t.equal("only the remote's name is taken off", baseOf(t), '{"remote":"origin","branch":"release/1.2"}');
+    t.equal("the architect's worktree starts from a fetch", startOf(t), "origin/release/1.2 true");
+    t.includes("the plan question", t.question("approve-plan/1").data.body, "Base `origin/release/1.2`, target `release/1.2`.");
+    t.equal("the target is fetched from the remote", targetOf(t), "done origin/release/1.2 true");
+  },
+});
+
+scenario("s43-local-branch-beside-a-remote-of-that-name", "a local branch feat/planner in a repository that also has a remote named feat", {
+  setup: (world) => {
+    sh(world.project, "remote", "add", "feat", world.origin);
+    sh(world.project, "branch", "-q", "feat/planner");
+  },
+  payload: { baseRef: "feat/planner" },
+  answers: { "approve-ship": { choice: "keep-local" } },
+  check: (t, sc, run) => {
+    t.equal("run status", run.status, "completed");
+    t.equal("the local branch wins, as it does for git", baseOf(t), '{"remote":null,"branch":"feat/planner"}');
+    t.equal("no fetch at the start", startOf(t), "feat/planner false");
+    t.equal("the target is checked as a local branch", targetOf(t), "done feat/planner false");
+  },
+});
+
+scenario("s44-remote-other-than-origin", "the base is a branch of a remote that is not called origin", {
+  setup: (world) => {
+    sh(world.project, "remote", "add", "fork", world.origin);
+    sh(world.project, "fetch", "-q", "fork");
+  },
+  payload: { baseRef: "fork/main" },
+  answers: { "approve-ship": { choice: "keep-local" } },
+  check: (t, sc, run) => {
+    t.equal("run status", run.status, "completed");
+    t.equal("git knows the remote", baseOf(t), '{"remote":"fork","branch":"main"}');
+    t.equal("the architect's worktree starts from a fetch", startOf(t), "fork/main true");
+    t.includes("the plan question", t.question("approve-plan/1").data.body, "Base `fork/main`, target `main`.");
+    t.equal("the target is fetched from that remote", targetOf(t), "done fork/main true");
+  },
+});
+
+scenario("s45-base-is-a-tag-with-a-slash", "the base is neither a local branch nor a branch of a remote", {
+  setup: (world) => sh(world.project, "tag", "rel/v1"),
+  payload: { baseRef: "rel/v1" },
+  answers: { "approve-ship": { choice: "keep-local" } },
+  check: (t, sc, run) => {
+    t.equal("run status", run.status, "completed");
+    t.equal("the name is kept whole", baseOf(t), '{"remote":null,"branch":"rel/v1"}');
+    t.equal("no fetch at the start", startOf(t), "rel/v1 false");
+    t.includes("the plan question shows what the target would be, so a person can correct it", t.question("approve-plan/1").data.body, "Base `rel/v1`, target `rel/v1`.");
+    t.equal("the target resolves in the repository", targetOf(t), "done rel/v1 false");
+  },
+});
+
+scenario("s46-project-given-as-an-id", "the project is an id, so there is no folder to ask git in before the first agent starts", {
+  payload: { project: "project-s46" },
+  answers: { "approve-ship": { choice: "keep-local" } },
+  check: (t, sc, run) => {
+    t.equal("run status", run.status, "completed");
+    t.equal("no git step before the plan", t.hasStep("resolve-base"), false);
+    t.equal("the base is read by its name", startOf(t), "origin/main true");
+    t.includes("the plan question", t.question("approve-plan/1").data.body, "Base `origin/main`, target `main`.");
+    t.equal("the target check asks git in the worktree", targetOf(t), "done origin/main true");
+  },
+});
+
+scenario("s47-project-is-no-repository", "the project folder is not a git repository", {
+  pauses: true,
+  payload: (world) => ({ project: path.join(world.home, "wt") }),
+  check: (t, sc, run, detail) => {
+    t.equal("the run pauses", detail.pausedAs, "paused");
+    t.equal("before any agent starts", sc.calls.length, 0);
+    t.includes("the pause names the step and the command", detail.pausedDetail ?? "", "resolve-base: git for-each-ref");
+    t.includes("and the folder", detail.pausedDetail ?? "", path.join(sc.world.home, "wt"));
+  },
+});
+
+scenario("s48-remote-base-not-fetched", "baseRef origin/main with startFromOrigin false: no fetch at the start, and the target is still main", {
+  payload: { baseRef: "origin/main", startFromOrigin: false },
+  answers: { "approve-ship": { choice: "keep-local" } },
+  check: (t, sc, run) => {
+    t.equal("run status", run.status, "completed");
+    t.equal("the input decides the fetch", startOf(t), "origin/main false");
+    t.includes("git decides the target", t.question("approve-plan/1").data.body, "Base `origin/main`, target `main`.");
+    t.equal("the target is fetched from the remote", targetOf(t), "done origin/main true");
+  },
+});
+
 // ---------------------------------------------------------------- runner
 
 const program = Effect.gen(function* () {
@@ -1255,7 +1411,9 @@ const program = Effect.gen(function* () {
         failures: [],
       };
       const started = Date.now();
-      const detail = yield* drive(workflows, sc, spec.payload ?? {});
+      spec.setup?.(sc.world);
+      const payload = typeof spec.payload === "function" ? spec.payload(sc.world) : (spec.payload ?? {});
+      const detail = yield* drive(workflows, sc, payload);
       const after = sc.pauses ? yield* workflows.get(detail.run.runId) : detail;
       const steps = new Map(after.steps.map((step) => [step.name, step]));
       const lines = [];
