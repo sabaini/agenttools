@@ -235,6 +235,23 @@ class MainTests(RepoTestCase):
         self.assertIn("This is a change review.", packet)
         self.assertTrue(summary["review_output_display_path"].endswith("-feat-change.md"))
 
+    def test_text_that_is_not_utf8_is_reviewed_with_replacement_characters(self) -> None:
+        self.write("legacy.txt", b"caf\xe9\n")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-q", "-m", "add legacy text")
+        git(self.repo, "checkout", "-q", "-b", "feat/latin1")
+        self.write("legacy.txt", b"caf\xe9 updated\n")
+        git(self.repo, "commit", "-q", "-am", "update legacy text")
+
+        _, packet = self.prepare("--scope", "branch", "--base", "main")
+        self.assertIn("-caf\ufffd\n+caf\ufffd updated", packet)
+
+        self.write("legacy.txt", b"caf\xe9 again\n")
+        self.write("new.txt", b"na\xefve\n")
+        _, packet = self.prepare("--scope", "working-tree")
+        self.assertIn("+caf\ufffd again", packet)
+        self.assertIn("+na\ufffdve", packet)
+
     def test_branch_scope_accepts_ranges_and_revision_expressions(self) -> None:
         self.feature_branch()
         sha = git(self.repo, "rev-parse", "--short", "HEAD").strip()

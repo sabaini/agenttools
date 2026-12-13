@@ -58,6 +58,26 @@ class InlineTests(unittest.TestCase):
             inline("(https://example.com/x_y)."), '(<a href="https://example.com/x_y">https://example.com/x_y</a>).'
         )
 
+    def test_link_labels_keep_code_images_and_escapes(self) -> None:
+        self.assertEqual(
+            inline("[`prepare_review.py`](./prepare_review.py)"),
+            '<a href="./prepare_review.py"><code>prepare_review.py</code></a>',
+        )
+        # Earlier fragments must not shift what a later label resolves to.
+        self.assertEqual(
+            inline("`first` and [`second` \\*lit\\*](./x) and `third`"),
+            '<code>first</code> and <a href="./x"><code>second</code> *lit*</a> and <code>third</code>',
+        )
+        self.assertEqual(
+            inline("[![badge](./b.png)](https://example.com)"),
+            '<a href="https://example.com"><img src="./b.png" alt="badge"></a>',
+        )
+        self.assertEqual(
+            inline("**[`run()`](./a.py)** then [*em* `c`](./b.py)"),
+            '<strong><a href="./a.py"><code>run()</code></a></strong> then <a href="./b.py"><em>em</em> <code>c</code></a>',
+        )
+        self.assertEqual(inline("[bad `label`](javascript:alert(1))"), "bad <code>label</code>")
+
     def test_unsafe_targets_are_dropped_but_labels_kept(self) -> None:
         self.assertEqual(inline("[click](javascript:alert(1))"), "click")
         self.assertEqual(inline("[click](JaVaScRiPt:alert)"), "click")

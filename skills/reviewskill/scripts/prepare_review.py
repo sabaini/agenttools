@@ -86,7 +86,9 @@ def run(args: Iterable[str], cwd: Path, allowed_codes: tuple[int, ...] = (0,)) -
         completed = subprocess.run(
             cmd,
             cwd=str(cwd),
-            text=True,
+            # Diffs may hold text in any encoding; never fail on undecodable bytes.
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
             check=False,
         )

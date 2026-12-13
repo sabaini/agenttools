@@ -12,7 +12,7 @@ Chrome DevTools Protocol tools for agent-assisted web automation. These tools co
 Run once before first use:
 
 ```bash
-cd {baseDir}/browser-tools
+cd "{baseDir}"
 npm install
 ```
 

@@ -338,6 +338,23 @@ test("prepareReviewRequest builds a branch review packet with the real engine", 
 	});
 });
 
+test("prepareReviewRequest tolerates diffs that are not valid UTF-8", async () => {
+	await withTempDir("review-ext-latin1-", async (root) => {
+		await makeRepo(root);
+		await fs.writeFile(path.join(root, "legacy.txt"), Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a]));
+		await git(root, "add", ".");
+		await git(root, "commit", "-q", "-m", "add latin-1 text");
+
+		const prepared = await prepareReviewRequest(realPi(), {
+			scope: { kind: "branch", base: "main" },
+			reviewIds: ["review-correctness"],
+			cwd: root,
+		});
+
+		assert.match(prepared.prompt, /\+caf\ufffd\n/);
+	});
+});
+
 test("prepareReviewRequest reports unknown refs and rubrics from the real engine", async () => {
 	await withTempDir("review-ext-errors-", async (root) => {
 		await makeRepo(root);

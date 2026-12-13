@@ -165,6 +165,21 @@ def is_safe_url(value: str, kind: str) -> bool:
 def render_inline(text: str, allow_links: bool = True) -> str:
     """Render inline Markdown to HTML, escaping everything that is not markup."""
     stash: list[str] = []
+    # Drop any stray NUL so user text can never forge a placeholder.
+    rendered = _render_inline(text.replace("\x00", ""), allow_links, stash)
+    while PLACEHOLDER_RE.search(rendered):
+        rendered = PLACEHOLDER_RE.sub(lambda match: stash[int(match.group(1))], rendered)
+    return rendered
+
+
+def _render_inline(text: str, allow_links: bool, stash: list[str]) -> str:
+    """Render one nesting level, leaving finished HTML behind as placeholders.
+
+    Finished fragments go into ``stash`` and are replaced by NUL-delimited
+    indexes so later rules cannot touch them. Link labels are rendered by a
+    nested call that shares the stash: a label may already hold placeholders
+    for its code spans, images and escapes, and they must stay resolvable.
+    """
 
     def hold(fragment: str) -> str:
         stash.append(fragment)
@@ -189,7 +204,7 @@ def render_inline(text: str, allow_links: bool = True) -> str:
         return hold(f'<img src="{escape(href)}" alt="{escape(alt)}"{title_attr(title)}>')
 
     def link(match: re.Match[str]) -> str:
-        label = render_inline(match.group(1), allow_links=False)
+        label = _render_inline(match.group(1), False, stash)
         href, title = target_of(match.group(2)), match.group(3)
         if not is_safe_url(href, "link"):
             return hold(label)
@@ -207,8 +222,6 @@ def render_inline(text: str, allow_links: bool = True) -> str:
             url = url[:-1]
         return hold(f'<a href="{escape(url)}">{escape(url)}</a>') + trailing
 
-    # Drop any stray NUL so user text can never forge a placeholder.
-    text = text.replace("\x00", "")
     text = CODE_SPAN_RE.sub(code_span, text)
     text = BACKSLASH_ESCAPE_RE.sub(lambda match: hold(escape(match.group(1))), text)
     text = IMAGE_RE.sub(image, text)
@@ -220,9 +233,6 @@ def render_inline(text: str, allow_links: bool = True) -> str:
     text = escape(text)
     for pattern, tag in EMPHASIS_RULES:
         text = pattern.sub(rf"<{tag}>\1</{tag}>", text)
-
-    while PLACEHOLDER_RE.search(text):
-        text = PLACEHOLDER_RE.sub(lambda match: stash[int(match.group(1))], text)
     return text
 
 
