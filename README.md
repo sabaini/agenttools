@@ -83,3 +83,18 @@ prepare_review scope=branch base=HEAD^...HEAD
 prepare_review scope=branch base=v1.2.0..main
 prepare_review scope=branch base=05dce7c^!
 ```
+
+## peterstack
+
+Six skills in `skills/peterstack/`, distilled from [pstack](https://github.com/cursor/plugins/tree/main/pstack), and the `develop` workflow for T3 Code in [`t3-workflows/`](t3-workflows/README.md). The notice and licence for the skills are in `third-party/pstack/`.
+
+The user guide is [docs/peterstack.md](docs/peterstack.md). It covers how to call each skill and what it does, how to start and steer a `develop` run, the setup for Claude Code, Codex, Antigravity and Pi, and what was tested.
+
+| Skill | What it is for | When it loads |
+| --- | --- | --- |
+| `rigor` | Evidence-first work on a bug, a perf problem, a refactor or a prototype | Only when you name it: `$rigor`, `/rigor` |
+| `correct` | Turn a mistake that agents keep repeating into a check | Only when you name it: `$correct`, `/correct` |
+| `interrogate` | Adversarial review in which a finding counts only when a run proves it | "try to break this", "adversarial review" |
+| `blast-radius` | What a change could break outside its diff | "what could this break", "blast radius" |
+| `benchmark-checklist` | Vet a performance number before acting on it | When a measured speedup or regression is about to be used |
+| `why` | Why code is the way it is, from the recorded history | "why does X work this way" |
