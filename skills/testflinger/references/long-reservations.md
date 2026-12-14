@@ -24,7 +24,7 @@ the `cephtools testflinger` wrapper can request longer reservations from
 The authenticated maximum reservation duration for `ceph-qa-1` is currently:
 
 ```text
-60400 seconds
+604000 seconds (~7 days)
 ```
 
 Use a smaller duration when the task does not need the full window. Cancel early
@@ -39,7 +39,7 @@ Preferred path:
 . ~/data/creds/api-token.sh
 
 cephtools testflinger reserve ceph-qa-1 \
-  --reserve-for 60400
+  --reserve-for 604000
 ```
 
 ## Raw Testflinger CLI
@@ -52,7 +52,7 @@ behavior:
 . ~/data/creds/api-token.sh
 
 testflinger reserve --queue ceph-qa-1 \
-  --reserve-for 60400
+  --reserve-for 604000
 ```
 
 Check `testflinger reserve --help` if the local CLI uses a different duration

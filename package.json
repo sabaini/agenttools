@@ -31,10 +31,11 @@
     "@sinclair/typebox": "*"
   },
   "scripts": {
-    "test": "node --test ./pi-extensions/test/*.test.ts"
+    "test": "npm run test:ts && npm run test:py",
+    "test:ts": "node --test ./pi-extensions/test/*.test.ts",
+    "test:py": "python3 -m unittest discover -s skills/reviewskill/tests"
   },
   "dependencies": {
-    "marked": "^15.0.12",
     "yaml": "^2.8.2"
   }
 }

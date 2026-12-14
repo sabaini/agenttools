@@ -17,6 +17,7 @@ import {
 	type PrInfo,
 	type ReviewScope,
 	type ReviewSelectionState,
+	type ReviewType,
 	type SelectionEntry,
 } from "./core.ts";
 
@@ -27,7 +28,7 @@ const PRESENT_REVIEW_TOOL_NAME = "present_review";
 const prepareReviewSchema = Type.Object({
 	scope: StringEnum(["working-tree", "branch", "repository", "pull-request"] as const),
 	reviewIds: Type.Optional(
-		Type.Array(Type.String({ description: "Review prompt ids like review-correctness" })),
+		Type.Array(Type.String({ description: "Rubric ids like review-correctness; all rubrics when omitted" })),
 	),
 	base: Type.Optional(Type.String({ description: "Base ref (branch/tag/commit) or range expression for branch reviews" })),
 	head: Type.Optional(Type.String({ description: "Head ref (branch/tag/commit) for branch reviews (defaults to current branch)" })),
@@ -74,17 +75,18 @@ export default function reviewExtension(pi: ExtensionAPI) {
 		name: PREPARE_REVIEW_TOOL_NAME,
 		label: "Prepare Review",
 		description:
-			"Prepare a deterministic review packet from loaded review templates and repository state.",
+			"Prepare a deterministic review packet from the review rubrics and repository state.",
 		promptSnippet: "Prepare a deterministic review packet for the current repository or branch.",
 		promptGuidelines: [
 			"Use this tool instead of asking the user to run /review when a workflow needs deterministic review input.",
 		],
 		parameters: prepareReviewSchema,
-		async execute(_toolCallId, params) {
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const prepared = await prepareReviewRequest(pi, {
 				reviewIds: params.reviewIds,
 				scope: parseToolScope(params),
 				outputPath: params.outputPath,
+				cwd: typeof ctx?.cwd === "string" ? ctx.cwd : undefined,
 			});
 
 			return {
@@ -99,7 +101,7 @@ export default function reviewExtension(pi: ExtensionAPI) {
 				details: {
 					branch: prepared.branch,
 					outputPath: prepared.outputPath,
-					reviewIds: prepared.activeReviews.map((review) => review.id),
+					reviewIds: prepared.reviewIds,
 					reviewInputLabel: prepared.reviewInputLabel,
 					reviewInputTitle: prepared.reviewInputTitle,
 					scope: params.scope,
@@ -154,9 +156,15 @@ export default function reviewExtension(pi: ExtensionAPI) {
 				return;
 			}
 
-			const reviewTypes = await loadReviewTypes(pi);
+			let reviewTypes: ReviewType[];
+			try {
+				reviewTypes = await loadReviewTypes(pi);
+			} catch (error) {
+				ctx.ui.notify(`Failed to load review rubrics: ${formatError(error)}`, "error");
+				return;
+			}
 			if (reviewTypes.length === 0) {
-				ctx.ui.notify(`No review templates found (${REVIEW_PREFIX}*.md).`, "error");
+				ctx.ui.notify(`No review rubrics found (${REVIEW_PREFIX}*.md).`, "error");
 				return;
 			}
 
@@ -222,6 +230,7 @@ export default function reviewExtension(pi: ExtensionAPI) {
 					reviewIds: activeReviewIds,
 					scope: scopeChoice,
 					presentationToolName: PRESENT_REVIEW_TOOL_NAME,
+					cwd: ctx.cwd,
 				});
 
 				if (ctx.isIdle()) {

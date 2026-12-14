@@ -22,8 +22,8 @@ from typing import Iterable
 
 DEFAULT_MAX_BYTES = 50 * 1024
 DEFAULT_MAX_LINES = 2000
-DEFAULT_MAIN_BRANCH = "main"
 REVIEW_PREFIX = "review-"
+DEFAULT_REVIEW_DIR = Path(".agent") / "reviews"
 
 
 class ReviewError(RuntimeError):
@@ -86,7 +86,9 @@ def run(args: Iterable[str], cwd: Path, allowed_codes: tuple[int, ...] = (0,)) -
         completed = subprocess.run(
             cmd,
             cwd=str(cwd),
-            text=True,
+            # Diffs may hold text in any encoding; never fail on undecodable bytes.
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
             check=False,
         )
@@ -133,15 +135,23 @@ def default_packet_path(branch: str, stamp: str) -> Path:
     return Path(".agent") / "review-packets" / f"review-packet-{stamp}-{sanitize_file_component(branch)}.md"
 
 
-def default_review_output_path(branch: str, stamp: str) -> Path:
-    return Path(".agent") / "reviews" / f"review-{stamp}-{sanitize_file_component(branch)}.md"
+def default_review_output_path(branch: str, stamp: str, review_dir: str | None = None) -> Path:
+    directory = Path(os.path.expanduser(review_dir)) if review_dir else DEFAULT_REVIEW_DIR
+    return directory / f"review-{stamp}-{sanitize_file_component(branch)}.md"
 
 
-def resolve_path(value: str | None, default_relative: Path, repo_root: Path) -> tuple[Path, str]:
+def resolve_path(value: str | None, default_relative: Path, repo_root: Path, start: Path) -> tuple[Path, str]:
+    """Resolve a repo-root-relative path and describe it relative to ``start``.
+
+    The reviewing agent writes the report from its own working directory, which
+    may be a subdirectory of the repository, so the display path has to be valid
+    from there rather than from the repository root.
+    """
     raw = Path(os.path.expanduser(value)) if value else default_relative
-    display = raw.as_posix()
-    absolute = raw if raw.is_absolute() else repo_root / raw
-    return absolute.resolve(), display
+    absolute = (raw if raw.is_absolute() else repo_root / raw).resolve()
+    if raw.is_absolute():
+        return absolute, absolute.as_posix()
+    return absolute, Path(os.path.relpath(absolute, start)).as_posix()
 
 
 def strip_frontmatter(text: str) -> str:
@@ -160,17 +170,43 @@ def review_label(review_id: str) -> str:
     return review_id.replace("-", " ")
 
 
-def load_rubrics(skill_dir: Path) -> list[Rubric]:
-    rubric_dir = skill_dir / "rubrics"
-    rubrics: list[Rubric] = []
-    for path in sorted(rubric_dir.glob("review-*.md")):
-        body = strip_frontmatter(path.read_text(encoding="utf-8"))
-        if not body:
-            raise ReviewError(f"Rubric is empty: {path}")
-        rubrics.append(Rubric(path.stem, review_label(path.stem), body, path))
-    if not rubrics:
-        raise ReviewError(f"No review rubrics found in {rubric_dir}")
-    return rubrics
+def load_rubrics(skill_dir: Path, extra_dirs: Iterable[str | Path] = ()) -> list[Rubric]:
+    """Load the bundled rubrics plus any ``review-*.md`` files in ``extra_dirs``.
+
+    A rubric in an extra directory replaces a bundled rubric with the same id, so
+    a project can override a rubric as well as add its own.
+    """
+    bundled_dir = skill_dir / "rubrics"
+    by_id: dict[str, Rubric] = {}
+    for rubric_dir in [bundled_dir, *(Path(os.path.expanduser(str(extra))) for extra in extra_dirs)]:
+        if not rubric_dir.is_dir():
+            raise ReviewError(f"Rubric directory not found: {rubric_dir}")
+        for path in sorted(rubric_dir.glob(f"{REVIEW_PREFIX}*.md")):
+            body = strip_frontmatter(path.read_text(encoding="utf-8"))
+            if not body:
+                raise ReviewError(f"Rubric is empty: {path}")
+            by_id[path.stem] = Rubric(path.stem, review_label(path.stem), body, path.resolve())
+    if not by_id:
+        raise ReviewError(f"No review rubrics found in {bundled_dir}")
+    return [by_id[rubric_id] for rubric_id in sorted(by_id)]
+
+
+def select_rubrics(rubrics: list[Rubric], requested: str | None) -> list[Rubric]:
+    """Return the rubrics named in a comma-separated list, or all of them."""
+    if requested is None:
+        return rubrics
+    names = [name.strip() for name in requested.split(",") if name.strip()]
+    if not names:
+        raise ReviewError("--rubrics was given but names no rubric.")
+
+    by_id = {rubric.id: rubric for rubric in rubrics}
+    selected: dict[str, Rubric] = {}
+    for name in names:
+        rubric = by_id.get(name) or by_id.get(f"{REVIEW_PREFIX}{name}")
+        if rubric is None:
+            raise ReviewError(f"Unknown rubric '{name}'. Available: {', '.join(by_id)}")
+        selected[rubric.id] = rubric
+    return [rubric for rubric in rubrics if rubric.id in selected]
 
 
 def parse_ref_range(value: str) -> RefRange | None:
@@ -538,6 +574,7 @@ def build_packet(
     review_output_display: str,
     max_lines: int,
     max_bytes: int,
+    all_rubrics: bool = True,
 ) -> str:
     truncated = apply_truncation_with_notice(
         review_input.text,
@@ -591,6 +628,11 @@ def build_packet(
         scope_contract = "\n- This is a change review. Focus on the diff/PR/range shown below."
 
     active_rubrics = ", ".join(rubric.id for rubric in rubrics)
+    rubric_instruction = (
+        "All available rubrics are active; do not ask the user to select rubrics."
+        if all_rubrics
+        else "Only the rubrics listed above are active; do not apply or ask about others."
+    )
     input_block = markdown_fence(truncated.content, review_input.fence_language)
 
     return f"""# Code review packet
@@ -605,7 +647,7 @@ Review report target: `{review_output_display}`
 
 ## Instructions for the reviewing agent
 
-Use this packet as the deterministic source of review input. All bundled rubrics are active; do not ask the user to select rubrics.
+Use this packet as the deterministic source of review input. {rubric_instruction}
 
 Scope contract:{scope_contract}
 
@@ -661,9 +703,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--scope",
-        required=True,
         choices=["working-tree", "branch", "pull-request", "repository"],
-        help="What to review.",
+        help="What to review. Required unless --list-rubrics is given.",
+    )
+    parser.add_argument(
+        "--rubrics",
+        help="Comma-separated rubric ids to apply, e.g. review-correctness,security. Defaults to all rubrics.",
+    )
+    parser.add_argument(
+        "--rubric-dir",
+        action="append",
+        default=[],
+        metavar="DIR",
+        help="Extra directory of review-*.md rubrics; repeatable. A rubric here replaces a bundled one with the same id.",
+    )
+    parser.add_argument(
+        "--list-rubrics",
+        action="store_true",
+        help="List the available rubrics and exit without preparing a packet.",
     )
     parser.add_argument("--cwd", default=os.getcwd(), help="Directory inside the git repository.")
     parser.add_argument("--base", help="Base ref, tag, commit, or revision expression for branch scope.")
@@ -682,6 +739,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pr", "--pr-ref", dest="pr_ref", help="PR number, URL, or branch accepted by gh pr view/diff.")
     parser.add_argument("--packet-path", help="Where to write the review packet Markdown.")
     parser.add_argument("--review-output", help="Review report path to instruct the agent to write.")
+    parser.add_argument(
+        "--review-dir",
+        help=f"Directory for the default-named review report when --review-output is not given. Defaults to {DEFAULT_REVIEW_DIR.as_posix()}.",
+    )
     parser.add_argument("--max-lines", type=int, default=DEFAULT_MAX_LINES, help="Maximum input lines embedded in the packet.")
     parser.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES, help="Maximum input bytes embedded in the packet.")
     parser.add_argument("--json", action="store_true", help="Print machine-readable JSON summary.")
@@ -693,19 +754,43 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        skill_dir = Path(__file__).resolve().parents[1]
+        available_rubrics = load_rubrics(skill_dir, args.rubric_dir)
+
+        if args.list_rubrics:
+            if args.json:
+                print(
+                    json.dumps(
+                        [
+                            {"id": rubric.id, "label": rubric.label, "path": str(rubric.path)}
+                            for rubric in available_rubrics
+                        ],
+                        indent=2,
+                    )
+                )
+            else:
+                for rubric in available_rubrics:
+                    print(f"{rubric.id}\t{rubric.path}")
+            return 0
+
+        if not args.scope:
+            parser.error("--scope is required unless --list-rubrics is given")
+
+        rubrics = select_rubrics(available_rubrics, args.rubrics)
         start = Path(args.cwd).expanduser().resolve()
         repo_root = find_repo_root(start)
         branch = current_branch(repo_root)
-        skill_dir = Path(__file__).resolve().parents[1]
-        rubrics = load_rubrics(skill_dir)
         review_input = get_review_input(args, repo_root, branch)
         stamp = timestamp()
 
-        packet_path, packet_display = resolve_path(args.packet_path, default_packet_path(branch, stamp), repo_root)
+        packet_path, packet_display = resolve_path(
+            args.packet_path, default_packet_path(branch, stamp), repo_root, start
+        )
         review_output_path, review_output_display = resolve_path(
             args.review_output,
-            default_review_output_path(branch, stamp),
+            default_review_output_path(branch, stamp, args.review_dir),
             repo_root,
+            start,
         )
 
         packet = build_packet(
@@ -716,6 +801,7 @@ def main(argv: list[str] | None = None) -> int:
             review_output_display=review_output_display,
             max_lines=args.max_lines,
             max_bytes=args.max_bytes,
+            all_rubrics=len(rubrics) == len(available_rubrics),
         )
 
         packet_path.parent.mkdir(parents=True, exist_ok=True)
@@ -731,7 +817,9 @@ def main(argv: list[str] | None = None) -> int:
                         "review_output_path": str(review_output_path),
                         "review_output_display_path": review_output_display,
                         "scope": args.scope,
+                        "branch": branch,
                         "review_input_label": review_input.label,
+                        "review_input_title": review_input.title,
                         "rubrics": [rubric.id for rubric in rubrics],
                     },
                     indent=2,
